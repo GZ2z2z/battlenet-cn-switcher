@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "battlenet-cn-switcher"
+version = "0.1.0"
+description = "国服暴雪战网无感多用户登录切换器（窗口贴附 + 状态快照隔离）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.7.0",
+]
+
+[project.gui-scripts]
+bnet-switcher = "bnet_switcher.main:main"
+bnet-watcher = "bnet_switcher.watcher:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bnet_switcher"]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.10.0",
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
