@@ -59,7 +59,7 @@ def main() -> int:
         "--onefile",
         "--windowed",
         "--name",
-        "暴雪战网多用户切换器",
+        "BattleNet-CN-Switcher",
         "--icon",
         str(icon_path),
         "--paths",
@@ -76,7 +76,7 @@ def main() -> int:
     cmd.append(str(root / "src" / "bnet_switcher" / "main.py"))
 
     subprocess.run(cmd, check=True, cwd=str(root))
-    out_exe = dist_dir / "暴雪战网多用户切换器.exe"
+    out_exe = dist_dir / "BattleNet-CN-Switcher.exe"
     print(f"Built standalone executable: {out_exe} ({out_exe.stat().st_size / 1024 / 1024:.2f} MB)")
     return 0
 
