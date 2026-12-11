@@ -7,7 +7,10 @@ from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystemTrayIcon
 
-from bnet_switcher.autostart import run_first_time_auto_setup
+from bnet_switcher.autostart import (
+    repair_desktop_shortcut_if_hijacked,
+    run_first_time_auto_setup,
+)
 from bnet_switcher.models import AppSettings, OverlayAnchor
 from bnet_switcher.process_ctrl import (
     is_battlenet_running,
@@ -163,6 +166,8 @@ class SwitcherController(QObject):
         self.app = app
         self.manager = ProfileManager()
         self._auto_setup_report = run_first_time_auto_setup(self.manager)
+        if not self._auto_setup_report.performed:
+            repair_desktop_shortcut_if_hijacked(self.manager.settings.battlenet_exe_path)
         self._watch_only = watch_only
         self._worker: _WorkerThread | None = None
         self._is_busy = False
@@ -218,7 +223,7 @@ class SwitcherController(QObject):
 
         self._exit_grace_timer = QTimer(self)
         self._exit_grace_timer.setSingleShot(True)
-        self._exit_grace_timer.setInterval(2000)
+        self._exit_grace_timer.setInterval(4000)
         self._exit_grace_timer.timeout.connect(self._on_exit_grace_timeout)
 
         self._event_thread = _WinEventThread(self)

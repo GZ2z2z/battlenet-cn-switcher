@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import subprocess
 import sys
 import winreg
@@ -7,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bnet_switcher.battlenet_paths import find_battlenet_exe, get_project_root
+from bnet_switcher.battlenet_paths import find_battlenet_exe, get_project_root, resolve_paths
 
 if TYPE_CHECKING:
     from bnet_switcher.profile_manager import ProfileManager
@@ -81,19 +82,67 @@ def set_autostart_enabled(enabled: bool) -> None:
         pass
 
 
+def _set_file_readonly(path: Path, readonly: bool) -> None:
+    if not path.exists():
+        return
+    file_attribute_readonly = 0x1
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+    if attrs == -1:
+        return
+    new_attrs = (attrs | file_attribute_readonly) if readonly else (attrs & ~file_attribute_readonly)
+    ctypes.windll.kernel32.SetFileAttributesW(str(path), new_attrs)
+
+
+def _ensure_local_icon_file(configured_bnet_exe: str = "") -> Path | None:
+    """Create a local .ico under data/ so the shortcut never points IconLocation to Battle.net.exe."""
+    paths = resolve_paths()
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    ico_path = paths.data_dir / "switcher.ico"
+    if ico_path.is_file():
+        return ico_path
+
+    try:
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+
+        from bnet_switcher.ui.theme import create_app_icon
+
+        bnet_exe = find_battlenet_exe(configured_bnet_exe)
+        if bnet_exe and bnet_exe.is_file():
+            large = ctypes.c_void_p()
+            count = ctypes.windll.shell32.ExtractIconExW(
+                str(bnet_exe), 0, ctypes.byref(large), None, 1
+            )
+            if count > 0 and large.value:
+                try:
+                    img = QImage.fromHICON(large.value)
+                    if not img.isNull() and img.save(str(ico_path), "ICO"):
+                        return ico_path
+                finally:
+                    ctypes.windll.user32.DestroyIcon(large)
+
+        if QApplication.instance() is not None:
+            create_app_icon(128).pixmap(128, 128).save(str(ico_path), "ICO")
+            if ico_path.is_file():
+                return ico_path
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def create_desktop_shortcut(configured_bnet_exe: str = "") -> Path:
     """Create a user Desktop shortcut that launches switcher silently + Battle.net together."""
     root = get_project_root()
     target, args = get_launcher_target(minimized=True)
-
-    bnet_exe = find_battlenet_exe(configured_bnet_exe)
-    icon_loc = f"{bnet_exe},0" if bnet_exe else f"{target},0"
+    local_ico = _ensure_local_icon_file(configured_bnet_exe)
+    icon_loc = f"{local_ico},0" if local_ico else f"{target},0"
 
     ps_script = (
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
         '$ws = New-Object -ComObject WScript.Shell; '
         '$desktop = [Environment]::GetFolderPath("Desktop"); '
         '$lnk = Join-Path $desktop "暴雪战网(多用户切换).lnk"; '
+        'if (Test-Path $lnk) { (Get-Item $lnk).IsReadOnly = $false }; '
         '$sc = $ws.CreateShortcut($lnk); '
         f'$sc.TargetPath = "{str(target).replace(chr(34), "")}"; '
         f'$sc.Arguments = "{args}"; '
@@ -108,7 +157,39 @@ def create_desktop_shortcut(configured_bnet_exe: str = "") -> Path:
         encoding="utf-8",
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    return Path(out.strip())
+    lnk_path = Path(out.strip())
+    # Mark shortcut Read-Only so external shortcut-repair tools cannot rewrite TargetPath
+    _set_file_readonly(lnk_path, True)
+    return lnk_path
+
+
+def repair_desktop_shortcut_if_hijacked(configured_bnet_exe: str = "") -> bool:
+    """Restore Desktop shortcut if an external tool rewrote its TargetPath to Battle.net."""
+    ps_check = (
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
+        '$desktop = [Environment]::GetFolderPath("Desktop"); '
+        '$lnk = Join-Path $desktop "暴雪战网(多用户切换).lnk"; '
+        'if (Test-Path $lnk) { '
+        '$sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); '
+        'Write-Output $sc.TargetPath }'
+    )
+    try:
+        current_target = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps_check],
+            text=True,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if not current_target:
+        return False
+    expected_target, _ = get_launcher_target(minimized=True)
+    if Path(current_target).name.lower() != expected_target.name.lower():
+        create_desktop_shortcut(configured_bnet_exe)
+        return True
+    return False
 
 
 def run_first_time_auto_setup(
