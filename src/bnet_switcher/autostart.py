@@ -130,26 +130,93 @@ def _ensure_local_icon_file(configured_bnet_exe: str = "") -> Path | None:
     return None
 
 
-def create_desktop_shortcut(configured_bnet_exe: str = "") -> Path:
-    """Create a user Desktop shortcut that launches switcher silently + Battle.net together."""
-    root = get_project_root()
-    target, args = get_launcher_target(minimized=True)
-    local_ico = _ensure_local_icon_file(configured_bnet_exe)
-    icon_loc = f"{local_ico},0" if local_ico else f"{target},0"
+SHORTCUT_NAME = "暴雪战网(多用户切换).lnk"
 
+
+def _get_known_folder_path(folder_name: str) -> Path | None:
+    ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f'Write-Output ([Environment]::GetFolderPath("{folder_name}"))'
+    )
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            text=True,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).strip()
+        return Path(out) if out else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _get_shortcut_candidates() -> list[tuple[str, Path]]:
+    """Return existing/target (label, lnk_path) entries for Desktop and Start Menu."""
+    items: list[tuple[str, Path]] = []
+    desktop = _get_known_folder_path("Desktop")
+    if desktop is not None:
+        items.append(("desktop", desktop / SHORTCUT_NAME))
+    programs = _get_known_folder_path("Programs")
+    if programs is not None:
+        items.append(("start_menu", programs / SHORTCUT_NAME))
+    return items
+
+
+def _read_shortcut_target(lnk_path: Path) -> tuple[str, str, bool]:
+    """Return (target_path, arguments, is_readonly) for an existing .lnk file."""
+    if not lnk_path.is_file():
+        return "", "", False
+    escaped = str(lnk_path).replace("'", "''")
+    ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$p = '{escaped}'; "
+        "$it = Get-Item -LiteralPath $p -Force; "
+        "$sc = (New-Object -ComObject WScript.Shell).CreateShortcut($p); "
+        'Write-Output ($sc.TargetPath + "`t" + $sc.Arguments + "`t" + $it.IsReadOnly)'
+    )
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            text=True,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "", "", False
+    parts = out.split("\t")
+    if len(parts) < 3:
+        return "", "", False
+    return parts[0].strip(), parts[1].strip(), parts[2].strip().lower() == "true"
+
+
+def _write_protected_shortcut(
+    lnk_path: Path,
+    target: Path,
+    args: str,
+    work_dir: Path,
+    icon_loc: str,
+) -> Path:
+    """Recreate a clean .lnk file (wiping any stale LinkInfo) and mark it Read-Only."""
+    lnk_path.parent.mkdir(parents=True, exist_ok=True)
+    escaped_lnk = str(lnk_path).replace("'", "''")
+    escaped_target = str(target).replace('"', "")
+    escaped_args = args.replace('"', '\\"')
+    escaped_wd = str(work_dir).replace('"', "")
+    escaped_icon = icon_loc.replace('"', "")
     ps_script = (
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
-        '$ws = New-Object -ComObject WScript.Shell; '
-        '$desktop = [Environment]::GetFolderPath("Desktop"); '
-        '$lnk = Join-Path $desktop "暴雪战网(多用户切换).lnk"; '
-        'if (Test-Path $lnk) { (Get-Item $lnk).IsReadOnly = $false }; '
-        '$sc = $ws.CreateShortcut($lnk); '
-        f'$sc.TargetPath = "{str(target).replace(chr(34), "")}"; '
-        f'$sc.Arguments = "{args}"; '
-        f'$sc.WorkingDirectory = "{str(root).replace(chr(34), "")}"; '
-        f'$sc.IconLocation = "{icon_loc}"; '
-        '$sc.Save(); '
-        'Write-Output $lnk'
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$lnk = '{escaped_lnk}'; "
+        "if (Test-Path -LiteralPath $lnk) { "
+        "(Get-Item -LiteralPath $lnk -Force).IsReadOnly = $false; "
+        "Remove-Item -LiteralPath $lnk -Force }; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($lnk); "
+        f'$sc.TargetPath = "{escaped_target}"; '
+        f'$sc.Arguments = "{escaped_args}"; '
+        f'$sc.WorkingDirectory = "{escaped_wd}"; '
+        f'$sc.IconLocation = "{escaped_icon}"; '
+        "$sc.Save(); "
+        "Write-Output $lnk"
     )
     out = subprocess.check_output(
         ["powershell", "-NoProfile", "-Command", ps_script],
@@ -157,39 +224,73 @@ def create_desktop_shortcut(configured_bnet_exe: str = "") -> Path:
         encoding="utf-8",
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    lnk_path = Path(out.strip())
+    created = Path(out.strip())
     # Mark shortcut Read-Only so external shortcut-repair tools cannot rewrite TargetPath
-    _set_file_readonly(lnk_path, True)
-    return lnk_path
+    _set_file_readonly(created, True)
+    return created
+
+
+def create_desktop_shortcut(configured_bnet_exe: str = "") -> Path:
+    """Create a protected Desktop shortcut and keep any Start Menu copy clean too."""
+    root = get_project_root()
+    target, args = get_launcher_target(minimized=True)
+    local_ico = _ensure_local_icon_file(configured_bnet_exe)
+    icon_loc = f"{local_ico},0" if local_ico else f"{target},0"
+
+    desktop = _get_known_folder_path("Desktop")
+    if desktop is None:
+        raise OSError("无法获取桌面目录路径")
+
+    desktop_lnk = _write_protected_shortcut(desktop / SHORTCUT_NAME, target, args, root, icon_loc)
+
+    programs = _get_known_folder_path("Programs")
+    if programs is not None:
+        start_lnk = programs / SHORTCUT_NAME
+        if start_lnk.exists():
+            _write_protected_shortcut(start_lnk, target, args, root, icon_loc)
+
+    return desktop_lnk
+
+
+def is_shortcut_hijacked(
+    current_target: str,
+    current_args: str,
+    is_readonly: bool,
+    expected_target: Path,
+    expected_args: str,
+) -> bool:
+    """Return True if a shortcut's target/args drifted or lost Read-Only protection."""
+    if not current_target:
+        return True
+    try:
+        target_matches = Path(current_target).resolve() == expected_target.resolve()
+    except OSError:
+        target_matches = Path(current_target).name.lower() == expected_target.name.lower()
+    return (
+        not target_matches
+        or current_args.strip() != expected_args.strip()
+        or not is_readonly
+    )
 
 
 def repair_desktop_shortcut_if_hijacked(configured_bnet_exe: str = "") -> bool:
-    """Restore Desktop shortcut if an external tool rewrote its TargetPath to Battle.net."""
-    ps_check = (
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
-        '$desktop = [Environment]::GetFolderPath("Desktop"); '
-        '$lnk = Join-Path $desktop "暴雪战网(多用户切换).lnk"; '
-        'if (Test-Path $lnk) { '
-        '$sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); '
-        'Write-Output $sc.TargetPath }'
-    )
-    try:
-        current_target = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", ps_check],
-            text=True,
-            encoding="utf-8",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ).strip()
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """Restore Desktop & Start Menu shortcuts if an external tool rewrote them."""
+    root = get_project_root()
+    expected_target, expected_args = get_launcher_target(minimized=True)
+    repaired = False
+    icon_loc: str | None = None
 
-    if not current_target:
-        return False
-    expected_target, _ = get_launcher_target(minimized=True)
-    if Path(current_target).name.lower() != expected_target.name.lower():
-        create_desktop_shortcut(configured_bnet_exe)
-        return True
-    return False
+    for _label, lnk_path in _get_shortcut_candidates():
+        if not lnk_path.is_file():
+            continue
+        cur_target, cur_args, is_ro = _read_shortcut_target(lnk_path)
+        if is_shortcut_hijacked(cur_target, cur_args, is_ro, expected_target, expected_args):
+            if icon_loc is None:
+                local_ico = _ensure_local_icon_file(configured_bnet_exe)
+                icon_loc = f"{local_ico},0" if local_ico else f"{expected_target},0"
+            _write_protected_shortcut(lnk_path, expected_target, expected_args, root, icon_loc)
+            repaired = True
+    return repaired
 
 
 def run_first_time_auto_setup(

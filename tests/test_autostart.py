@@ -78,3 +78,72 @@ def test_first_time_auto_setup_detects_bnet_and_marks_initialized(
     # Second call should be a no-op unless force=True
     report2 = autostart.run_first_time_auto_setup(mgr)
     assert report2.performed is False
+
+
+def test_is_shortcut_hijacked_detects_rewritten_target_and_writable(tmp_path: Path) -> None:
+    expected = tmp_path / "pythonw.exe"
+    expected.write_bytes(b"")
+    other = tmp_path / "Battle.net Launcher.exe"
+    other.write_bytes(b"")
+
+    assert (
+        autostart.is_shortcut_hijacked(
+            str(expected), "-m bnet_switcher.main --minimized", True, expected, "-m bnet_switcher.main --minimized"
+        )
+        is False
+    )
+    assert (
+        autostart.is_shortcut_hijacked(
+            str(other), "-m bnet_switcher.main --minimized", True, expected, "-m bnet_switcher.main --minimized"
+        )
+        is True
+    )
+    assert (
+        autostart.is_shortcut_hijacked(
+            str(expected), "-m bnet_switcher.main --minimized", False, expected, "-m bnet_switcher.main --minimized"
+        )
+        is True
+    )
+
+
+def test_repair_shortcuts_repairs_start_menu_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop_lnk = tmp_path / "Desktop" / autostart.SHORTCUT_NAME
+    start_lnk = tmp_path / "StartMenu" / autostart.SHORTCUT_NAME
+    desktop_lnk.parent.mkdir(parents=True)
+    start_lnk.parent.mkdir(parents=True)
+    desktop_lnk.write_bytes(b"d")
+    start_lnk.write_bytes(b"s")
+
+    expected = tmp_path / "pythonw.exe"
+    expected.write_bytes(b"")
+    expected_args = "-m bnet_switcher.main --minimized"
+
+    monkeypatch.setattr(autostart, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(autostart, "get_launcher_target", lambda minimized=True: (expected, expected_args))
+    monkeypatch.setattr(autostart, "_ensure_local_icon_file", lambda _exe="": tmp_path / "switcher.ico")
+    monkeypatch.setattr(
+        autostart,
+        "_get_shortcut_candidates",
+        lambda: [("desktop", desktop_lnk), ("start_menu", start_lnk)],
+    )
+    monkeypatch.setattr(
+        autostart,
+        "_read_shortcut_target",
+        lambda p: (
+            (str(expected), expected_args, True)
+            if p == desktop_lnk
+            else (r"C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe", expected_args, False)
+        ),
+    )
+
+    repaired_paths: list[Path] = []
+    monkeypatch.setattr(
+        autostart,
+        "_write_protected_shortcut",
+        lambda lnk, *_args: repaired_paths.append(lnk) or lnk,
+    )
+
+    assert autostart.repair_desktop_shortcut_if_hijacked() is True
+    assert repaired_paths == [start_lnk]
